@@ -11,24 +11,6 @@ const pending = new WeakMap();
 const models = new Map();
 const rawResponses = new WeakMap();
 
-const GROQ_BASE_URL = 'https://api.groq.com/openai/v1';
-const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com/v1beta';
-
-const GROQ_PREFERRED_MODELS = {
-    STRATEGY: [
-        'llama-3.3-70b-versatile',
-        'openai/gpt-oss-120b',
-        'openai/gpt-oss-20b',
-        'llama-3.1-8b-instant'
-    ],
-    EVALUATION: [
-        'openai/gpt-oss-120b',
-        'llama-3.3-70b-versatile',
-        'openai/gpt-oss-20b',
-        'llama-3.1-8b-instant'
-    ]
-};
-
 const rawResponse = d =>
     d &&
     typeof d === 'object' &&
@@ -36,227 +18,32 @@ const rawResponse = d =>
         ? rawResponses.get(d)
         : JSON.stringify(d, null, 2);
 
-const env = (kind, suffix) => {
-    const val =
-        process.env[`GEMINI_${kind}_${suffix}`] ??
-        process.env[`GROQ_${kind}_${suffix}`] ??
-        (suffix === 'API_KEY' ? process.env.GROQ_API_KEY : undefined);
-
-    return typeof val === 'string' ? val.trim() : val;
-};
-
-const isGroqProvider = (kind, key) =>
-    key.startsWith('gsk_') ||
-    /^groq$/i.test(
-        env(kind, 'PROVIDER') ||
-        process.env.AI_PROVIDER ||
-        ''
-    );
-
-const extractErrorDetail = async res => {
-    try {
-        const body = await res.text();
-        if (!body) return '';
-
-        try {
-            const parsed = JSON.parse(body);
-            const msg = parsed?.error?.message || parsed?.message;
-            return msg ? `: ${msg}` : '';
-        } catch {
-            return `: ${body.slice(0, 140)}`;
-        }
-    } catch {
-        return '';
-    }
-};
-
-const parseModelJson = (text, provider) => {
-    const cleaned = text
-        .replace(/<think>[\s\S]*?<\/think>/gi, '')
-        .replace(/^```(?:json)?\s*/i, '')
-        .replace(/\s*```$/i, '')
-        .trim();
-
-    try {
-        const parsed = JSON.parse(cleaned);
-
-        if (
-            parsed &&
-            typeof parsed === 'object'
-        ) {
-            rawResponses.set(parsed, text);
-        }
-
-        return parsed;
-
-    } catch {
-        const e = Error(
-            `${provider} returned invalid JSON`
-        );
-
-        e.responseText = text;
-
-        throw e;
-    }
-};
-
-// GROQ API REQUEST
-
-async function callGroq(kind, prompt, key) {
-    const headers = {
-        Authorization: `Bearer ${key}`,
-        'Content-Type': 'application/json'
-    };
-
-    const cacheKey = `groq:${kind}`;
-
-    const configuredModel =
-        process.env[`GROQ_${kind}_MODEL`]?.trim() ||
-        env(kind, 'MODEL');
-
-    // Ignore leftover Gemini model names if a Groq key is configured.
-    let model =
-        configuredModel &&
-        !/^(models\/)?gemini/i.test(configuredModel)
-            ? configuredModel
-            : models.get(cacheKey);
-
-    // Automatically discover compatible Groq chat models.
-
-    if (!model) {
-        const res = await fetch(
-            `${GROQ_BASE_URL}/models`,
-            {
-                headers,
-                signal: AbortSignal.timeout(10000)
-            }
-        );
-
-        if (!res.ok) {
-            const detail = await extractErrorDetail(res);
-            throw Error(
-                `Groq model discovery failed: ${res.status}${detail}`
-            );
-        }
-
-        const d = await res.json();
-
-        const candidates = (d.data || []).filter(x =>
-            x?.id &&
-            x.active !== false &&
-            !/whisper|tts|orpheus|guard|safeguard|embed|compound|audio|speech|playai|distil/i
-                .test(x.id)
-        );
-
-        const availableIds = new Set(
-            candidates.map(x => x.id)
-        );
-
-        const preferred =
-            GROQ_PREFERRED_MODELS[kind] ||
-            GROQ_PREFERRED_MODELS.STRATEGY;
-
-        model =
-            preferred.find(id => availableIds.has(id)) ||
-            candidates.find(x =>
-                /llama|gpt-oss|qwen/i.test(x.id)
-            )?.id ||
-            candidates[0]?.id;
-
-        if (!model) {
-            throw Error('No compatible Groq model');
-        }
-
-        models.set(cacheKey, model);
-    }
-
-    const res = await fetch(
-        `${GROQ_BASE_URL}/chat/completions`,
-        {
-            method: 'POST',
-
-            headers,
-
-            signal: AbortSignal.timeout(
-                Number(
-                    process.env.AI_REQUEST_TIMEOUT_MS
-                ) || 45000
-            ),
-
-            body: JSON.stringify({
-                model,
-
-                temperature: 0.2,
-
-                max_completion_tokens:
-                    kind === 'STRATEGY'
-                        ? 16384
-                        : 8192,
-
-                response_format: {
-                    type: 'json_object'
-                },
-
-                messages: [
-                    {
-                        role: 'system',
-                        content:
-                            'Return ONLY a single valid JSON object matching the requested schema. Do not include markdown fences or extra text.'
-                    },
-                    {
-                        role: 'user',
-                        content: prompt
-                    }
-                ]
-            })
-        }
-    );
-
-    if (!res.ok) {
-        const detail = await extractErrorDetail(res);
-
-        if (
-            res.status === 404 ||
-            (res.status === 400 && /model/i.test(detail))
-        ) {
-            models.delete(cacheKey);
-        }
-
-        throw Error(
-            `Groq HTTP ${res.status}${detail}`
-        );
-    }
-
-    const d = await res.json();
-
-    const text = d.choices?.[0]?.message?.content;
-
-    if (!text) {
-        throw Error('Empty Groq response');
-    }
-
-    return parseModelJson(text, 'Groq');
-}
+const env = (kind, suffix) =>
+    process.env[`GEMINI_${kind}_${suffix}`];
 
 // GEMINI API REQUEST
 
-async function callGemini(kind, prompt, key) {
+export async function call(kind, prompt) {
+    const key = env(kind, 'API_KEY');
+
+    if (!key) {
+        throw Error('API key not configured');
+    }
+
     const headers = {
         'x-goog-api-key': key,
         'Content-Type': 'application/json'
     };
 
-    const cacheKey = `gemini:${kind}`;
-
     let model =
         env(kind, 'MODEL') ||
-        models.get(cacheKey);
+        models.get(kind);
 
     // Automatically discover compatible models.
 
     if (!model) {
         let url =
-            `${GEMINI_BASE_URL}/models?pageSize=100`;
+            'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100';
 
         let all = [];
 
@@ -282,7 +69,7 @@ async function callGemini(kind, prompt, key) {
             all.push(...d.models || []);
 
             url = d.nextPageToken
-                ? `${GEMINI_BASE_URL}/models?pageSize=100&pageToken=` +
+                ? 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&pageToken=' +
                   encodeURIComponent(d.nextPageToken)
                 : null;
         }
@@ -311,13 +98,13 @@ async function callGemini(kind, prompt, key) {
             throw Error('No compatible model');
         }
 
-        models.set(cacheKey, model);
+        models.set(kind, model);
     }
 
     model = model.replace(/^models\//, '');
 
     const res = await fetch(
-        `${GEMINI_BASE_URL}/models/${encodeURIComponent(model)}:generateContent`,
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
         {
             method: 'POST',
 
@@ -354,7 +141,7 @@ async function callGemini(kind, prompt, key) {
 
     if (!res.ok) {
         if ([404, 400].includes(res.status)) {
-            models.delete(cacheKey);
+            models.delete(kind);
         }
 
         throw Error(
@@ -374,23 +161,27 @@ async function callGemini(kind, prompt, key) {
         throw Error('Empty Gemini response');
     }
 
-    return parseModelJson(text, 'Gemini');
-}
+    try {
+        const parsed = JSON.parse(text);
 
-// UNIFIED AI REQUEST DISPATCHER
+        if (
+            parsed &&
+            typeof parsed === 'object'
+        ) {
+            rawResponses.set(parsed, text);
+        }
 
-export async function call(kind, prompt) {
-    const key = env(kind, 'API_KEY');
+        return parsed;
 
-    if (!key) {
-        throw Error('API key not configured');
+    } catch {
+        const e = Error(
+            'Gemini returned invalid JSON'
+        );
+
+        e.responseText = text;
+
+        throw e;
     }
-
-    if (isGroqProvider(kind, key)) {
-        return callGroq(kind, prompt, key);
-    }
-
-    return callGemini(kind, prompt, key);
 }
 
 // COMPACT PLAYER DATA
@@ -489,7 +280,7 @@ export function snapshot(
     };
 }
 
-// AI STRATEGY PROMPT
+// GEMINI STRATEGY PROMPT
 
 export const strategyPrompt = s => `
 You manage independent competitive IPL fantasy
@@ -611,7 +402,7 @@ CURRENT AUCTION STATE:
 ${JSON.stringify(s)}
 `;
 
-// VALIDATE AI RESPONSE
+// VALIDATE GEMINI RESPONSE
 
 export function validatePlan(r, s, d) {
     if (
@@ -757,7 +548,7 @@ export function validatePlan(r, s, d) {
     return out;
 }
 
-// AI STRATEGY SCHEDULER
+// GEMINI STRATEGY SCHEDULER
 //
 // Before auction: request lots 1-10.
 // At lot 7: request lots 11-20.
@@ -875,7 +666,7 @@ export function schedule(
 
             if (!plan) {
                 throw Error(
-                    'Incomplete or invalid AI strategy; retry required'
+                    'Incomplete or invalid Gemini strategy; retry required'
                 );
             }
 
@@ -891,7 +682,7 @@ export function schedule(
 
             save(r);
 
-            // Send the actual AI response to
+            // Send the actual Gemini response to
             // the authenticated host.
 
             report({
@@ -917,7 +708,7 @@ export function schedule(
 
                 r.strategyError = String(
                     e.message ||
-                    'AI strategy request failed'
+                    'Gemini request failed'
                 ).slice(0, 250);
 
                 save(r);
@@ -960,7 +751,7 @@ export function schedule(
     );
 }
 
-// HOST RETRY AFTER AI FAILURE
+// HOST RETRY AFTER GEMINI FAILURE
 
 export function retryStrategy(r) {
     if (
