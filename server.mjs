@@ -1,8 +1,8 @@
 import {coverage,hasHistory} from './historical.mjs';
-import {schedule} from './gemini.mjs';
+import {schedule,retryStrategy} from './gemini.mjs';
 import {Worker} from 'node:worker_threads';
 import {analyzeTournament} from './tournament-analysis.mjs';
-import {voiceAction} from './voice.mjs';
+import {voiceAction, voiceDisconnect, voiceRateOK, VOICE_ACTIONS} from './voice.mjs';
 import {readFileSync} from 'node:fs';
 import express from 'express';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -93,7 +93,7 @@ function teamMetadata(){return Object.fromEntries(keys.map(k=>{const t=teamCatal
 for (let r of rooms.values()) {
     r.bidSeconds = bidWindow(r);
 
-    r.ai_mode = 'Adaptive competitive AI'; delete r.evaluation; delete r.evaluationPending; delete r.evaluationError; r.analysisPending=false; r.simulationPending=false; if(r.strategyStatus==='pending'||r.strategyStatus==='queued'){r.strategyStatus='fallback';r.strategyRequested=null;}
+    r.ai_mode = 'Adaptive competitive AI'; delete r.evaluation; delete r.evaluationPending; delete r.evaluationError; r.analysisPending=false; r.simulationPending=false; if(!r.geminiRequired){delete r.activeStrategy;delete r.previousStrategy;delete r.stagedStrategy;delete r.strategyRequested;r.strategyStatus='local';}else if(r.strategyStatus==='pending'||r.strategyStatus==='queued'){r.strategyStatus='retry';delete r.strategyRequested;}
 
     if (r.phase === 'auction') {
         r.paused = true;
@@ -117,7 +117,7 @@ const server = createServer(app);
 
 const wss = new WebSocketServer({
     noServer: true,
-    maxPayload: 16384
+    maxPayload: 65536
 });
 
 app.disable('x-powered-by');
@@ -276,7 +276,8 @@ function publicState(r) {
         voiceEnabled:r.voiceEnabled!==false,
         ...state,
         activeStrategy:undefined, stagedStrategy:undefined, previousStrategy:undefined,
-        strategySource:r.phase!=='auction'?null:keys.some(k=>!r.teams[k].owner&&[r.activeStrategy,r.previousStrategy].some(p=>p?.teams?.[k]?.bids?.[r.lot]?.id===r.current))?'gemini':r.lot<=10?'random':'local',
+        strategySource:r.phase!=='auction'?null:r.strategyWaiting?'waiting':r.geminiRequired?'gemini':keys.some(k=>!r.teams[k].owner)?'local':'human-only',
+        geminiHostDebug:process.env.GEMINI_HOST_DEBUG==='true',
         aggressiveBid:aggressiveBid(r),
 
         teams,
@@ -365,6 +366,12 @@ function broadcast(r) {
     }
 }
 
+// Raw model output is delivered only to the authenticated room host, never in public state.
+function notifyGemini(r, data) {
+    if(process.env.GEMINI_HOST_DEBUG!=='true')return;
+    const hostSocket=sockets.get(r.code)?.get(r.host);
+    if(hostSocket)send(hostSocket,{type:'gemini_response',...data});
+}
 function changed(r) {
     if(r.phase==='selection' && coverage.loaded && !r.coverageXIInitialized){
         r.coverageXIInitialized=true; for(const k of keys){const t=r.teams[k];if(!t.xi.every(hasHistory)){try{optimize(t,t.squad.filter(hasHistory));}catch{}}}
@@ -428,7 +435,7 @@ app.get('/logos/:filename',(req,res)=>{const f=req.params.filename;if(!/^(csk|mi
 app.get('/healthz', (req, res) => {
     res.json({
         status: 'ok',
-        rooms: rooms.size, historical:coverage.loaded
+        rooms: rooms.size, historical:coverage.loaded, voiceProtocol:3, auctionProtocol:8, turnConfigured:!!(process.env.VOICE_TURN_URLS&&process.env.VOICE_TURN_SECRET)
     });
 });
 
@@ -757,7 +764,7 @@ wss.on('connection', (ws, code) => {
                 con.set(k, ws);
 
                 if (old && old !== ws) {
-                    for(const peer of con.values())send(peer,{type:"voice_peer_left",team:k});
+                    voiceDisconnect({r,con,send,k});
                     old.close(
                         4001,
                         'Replaced by same session'
@@ -771,6 +778,12 @@ wss.on('connection', (ws, code) => {
 
             if (con.get(k) !== ws) return;
 
+            if (VOICE_ACTIONS.has(d.action)) {
+                if (!voiceRateOK(ws)) throw Error('Voice signaling rate limit');
+                voiceAction({d,k,host:k===r.host,r,con,send});
+                if(d.action==='voice_enabled') changed(r);
+                return;
+            }
             let now = clock();
 
             if (now - last > 1) {
@@ -786,7 +799,6 @@ wss.on('connection', (ws, code) => {
             let host = k === r.host;
 
             let a = d.action;
-            if(voiceAction({d,k,host,r,con,send,broadcast})){if(a==='voice_enabled')save(r);return;}
             if(d.actionId!==undefined){if(typeof d.actionId!=='string'||d.actionId.length>100)throw Error('Invalid action ID');r.actionIds ||= {};r.actionIds[k] ||= [];if(r.actionIds[k].includes(d.actionId))throw Error('Duplicate action');}
 
 
@@ -825,8 +837,11 @@ wss.on('connection', (ws, code) => {
                     );
                 }
 
+                r.geminiRequired=keys.some(x=>!r.teams[x].owner);
                 start(r, now);
             }
+
+            else if(a==='retry_strategy'&&host&&r.phase==='auction'&&r.geminiRequired){retryStrategy(r);}
 
             // SELECTABLE TIMER: 3 OR 5 SECONDS
 
@@ -913,6 +928,7 @@ wss.on('connection', (ws, code) => {
                     );
                 }
 
+                if(r.round&&r.geminiRequired)throw Error('Accelerated queue is locked while Gemini plans are active');
                 if (
                     r.round &&
                     r.queue.slice(r.cursor).includes(i)
@@ -1079,7 +1095,7 @@ wss.on('connection', (ws, code) => {
             con?.get(k) === ws
         ) {
             con.delete(k);
-            for(const peer of con.values())send(peer,{type:"voice_peer_left",team:k});
+            voiceDisconnect({r,con,send,k});
             const connected=keys.filter(x=>con.get(x)?.readyState===WebSocket.OPEN);
             if(r.phase==='auction'&&r.current&&!r.paused&&connected.length&&connected.every(x=>r.skipVotes?.includes(x))){sell(r,clock());changed(r);}else broadcast(r);
         }
@@ -1110,10 +1126,10 @@ setInterval(() => {
 setInterval(() => {
     for (let r of rooms.values()) {
         try {
-            schedule(r,changed);
+            schedule(r,changed,undefined,notifyGemini);
             if (tick(r)) {
                 changed(r);
-                schedule(r,changed);
+                schedule(r,changed,undefined,notifyGemini);
             }
         } catch (e) {
             console.error(
