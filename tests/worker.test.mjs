@@ -1,0 +1,5 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {Worker} from 'node:worker_threads';import {newRoom,start,tick,keys,bestXI} from '../engine.mjs';import {coverage,hasHistory} from '../historical.mjs';
+test('worker generates actual historical match in separate thread',{skip:!coverage.loaded,timeout:30000},async()=>{
+ const r=newRoom('W','seed');start(r,1);let now=1;for(let i=0;i<40000&&r.phase==='auction';i++){now+=.7;tick(r,now);}for(const k of keys)r.teams[k].xi=bestXI(r.teams[k].squad.filter(hasHistory));
+ const worker=new Worker(new URL('../workers/simulation-worker.mjs',import.meta.url),{workerData:{room:r,limit:1}});const msgs=[];try{await new Promise((resolve,reject)=>{worker.on('message',m=>{if(m.error)reject(Error(m.error));else if(m.done)resolve();else msgs.push(m.match);});worker.on('error',reject);worker.on('exit',c=>{if(c)reject(Error('worker exited '+c));});});assert.equal(msgs.length,1);assert.equal(msgs[0].id,0);assert.ok(msgs[0].innings.every(x=>x.events.length>0));}finally{await worker.terminate();}
+});

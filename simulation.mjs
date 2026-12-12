@@ -1,0 +1,40 @@
+import {sample,coverage,hasHistory,historicalType,bowlingQuality} from './historical.mjs';
+import {P,keys,strength,rng} from './engine.mjs';
+function history(p,field,fallback){let vals=Object.entries(p.stats).filter(([y,v])=>v?.[field]!=null).map(([y,v])=>[+y-2022,v[field]]);return vals.length?vals.reduce((s,[w,v])=>s+w*v,0)/vals.reduce((s,[w])=>s+w,0):fallback}
+const bat=id=>{let p=P[id];return Math.max(35,Math.min(110,p.rating-(p.role==='BOWL'?37:p.role==='AR'?5:0)+(history(p,'strike_rate',145)-145)*.09))};
+const bowl=id=>{let p=P[id];return p.rating-(p.role==='AR'?7:0)+(history(p,'wickets',15)-15)*.15};
+export function innings(random,xi,opp,target=null,pitch=0,limit=120,maxWickets=10,log=true,plan=null){
+ if(!coverage.loaded)throw Error('Historical JSON missing');
+ const missing=xi.filter(id=>!hasHistory(id));if(missing.length)throw Error('Missing batting history: '+missing.map(id=>P[id].name).join(', '));
+ const bat=Object.fromEntries(xi.map(id=>[id,{runs:0,balls:0,fours:0,sixes:0,out:false,entered:false}]));
+ const ids=opp.filter(id=>['BOWL','AR'].includes(P[id].role));if(ids.length<5)throw Error('Need five bowling options');
+ const bow=Object.fromEntries(ids.map(id=>[id,{balls:0,runs:0,wickets:0,wides:0,noballs:0,maidens:0}]));
+ let a=0,b=1,n=2,runs=0,wickets=0,balls=0,extras=0,events=[],partnerships=[],stand=0,q,free=false,attempts=0,overRuns=0,lastBowler=null;
+ const extraBreakdown={wides:0,noballs:0,byesLegbyesPenalty:0};const sampling={};bat[xi[a]].entered=bat[xi[b]].entered=true;
+ while(balls<limit&&wickets<maxWickets&&(target===null||runs<target)){
+   if(++attempts>2000)throw Error('Delivery limit exceeded');
+   if(!q){const over=Math.floor(balls/6);let remaining=Math.ceil(limit/6)-over-1;let eligible=ids.filter(id=>bow[id].balls<24&&id!==lastBowler&&ids.reduce((sum,j)=>sum+Math.min(4-bow[j].balls/6-(j===id?1:0),j===id?Math.floor(remaining/2):Math.ceil(remaining/2)),0)>=remaining);const preferred=eligible.filter(id=>historicalType(id)===(over>=6&&over<15?'spin':'pace'));
+     q=plan?.[over]??(preferred.length?preferred:eligible).sort((a,b)=>bow[a].balls-bow[b].balls||bowlingQuality(b,over)-bowlingQuality(a,over)||bowl(b)-bowl(a))[0];if(!q||!eligible.includes(q))throw Error('No eligible bowler');overRuns=0;}
+   const striker=xi[a],other=xi[b],bb=bat[striker],bo=bow[q],d=sample(random,striker,Math.floor(balls/6),bb.balls,q),legal=!d.wd&&!d.nb,score=d.r+d.e;
+   const out=d.out&&(!(free||d.nb)||['run out','obstructing the field','hit the ball twice'].includes(d.out));const non=d.non;
+   const phase=balls<36?"PP":balls<90?"MID":"DEATH";const label=`${Math.floor(balls/6)}.${balls%6+1}`;runs+=score;extras+=d.e;stand+=score;const charged=score-d.bye;bo.runs+=charged;overRuns+=charged;
+   bb.runs+=d.r;bb.fours+=+(d.r===4&&d.boundary);bb.sixes+=+(d.r===6&&d.boundary);if(!d.wd)bb.balls++;
+   bo.wides+=d.wd;bo.noballs+=d.nb;extraBreakdown.wides+=d.wd;extraBreakdown.noballs+=d.nb;extraBreakdown.byesLegbyesPenalty+=d.e-d.wd-d.nb;
+   sampling[d.samplingLevel]=(sampling[d.samplingLevel]||0)+1;
+   if(legal){balls++;bo.balls++;free=false;}if(d.nb)free=true;
+   // Historical run-out crossing/end is not encoded. Infer ends from completed runs; catches put new batter at striker's end.
+   const victim=out?striker:non?other:null;
+   if((score-(d.wd?1:0)-(d.nb?1:0)-d.penalty)%2)[a,b]=[b,a];
+   if(victim!==null){wickets++;bat[victim].out=true;bat[victim].dismissal=out?d.out:'run out';if(out&&['bowled','caught','caught and bowled','lbw','stumped','hit wicket'].includes(d.out))bo.wickets++;partnerships.push(stand);stand=0;
+     if(n<xi.length&&wickets<maxWickets){const next=xi[n];if(xi[a]===victim)a=n++;else b=n++;bat[next].entered=true;}}
+   if(log)events.push({ball:label+(legal?'':'+'),batter:striker,bowler:q,bowlerType:historicalType(q),outcome:victim!==null?'W':d.wd?'Wd':d.nb?'Nb':String(d.r),runs,wickets,legal,nonStriker:other,phase,ballsFacedBefore:bb.balls-(!d.wd?1:0),sourceBatter:d.sourceBatter,sourceBowler:d.bowler,sourceDate:d.date,sourceDelivery:d.delivery,deliveryRuns:score,batterRuns:d.r,extras:d.e,dismissed:victim,dismissal:victim!==null?(out?d.out:'run out'):null,samplingLevel:d.samplingLevel,poolSize:d.poolSize});
+   if(legal&&balls%6===0){[a,b]=[b,a];if(overRuns===0)bo.maidens++;lastBowler=q;q=null;}
+ }
+ if(stand)partnerships.push(stand);for(const x of Object.values(bat))x.sr=x.balls?+(100*x.runs/x.balls).toFixed(2):0;for(const x of Object.values(bow))x.economy=x.balls?+(6*x.runs/x.balls).toFixed(2):0;
+ return {runs,wickets,balls,extras,extraBreakdown,bat,bowl:bow,events,partnerships,sampling};
+}
+export function fixture(){let a=[...keys],rounds=[];for(let j=0;j<9;j++){rounds.push(Array.from({length:5},(_,i)=>(j+i)%2===0?[a[i],a.at(-i-1)]:[a.at(-i-1),a[i]]));a=[a[0],a.at(-1),...a.slice(1,-1)]}return [...rounds.flat(),...rounds.slice(0,5).flat().map(([a,b])=>[b,a])]}
+export function standings(r){let t=Object.fromEntries(keys.map(k=>[k,{team:k,played:0,wins:0,losses:0,points:0,rf:0,ra:0,bf:0,ba:0,nrr:0,high:0,low:null}]));for(let m of r.matches){if(m.stage!=='League')continue;let [a,b]=m.teams,[x,y]=m.innings;for(let [k,v,w] of [[a,x,y],[b,y,x]]){let s=t[k];s.played++;s.wins+=+(m.winner===k);s.losses+=+(m.winner!==k);s.points+=2*(m.winner===k);s.rf+=v.runs;s.ra+=w.runs;s.bf+=v.wickets===10?120:v.balls;s.ba+=w.wickets===10?120:w.balls;s.high=Math.max(s.high,v.runs);s.low=s.low===null?v.runs:Math.min(s.low,v.runs);s.nrr=+(6*s.rf/Math.max(1,s.bf)-6*s.ra/Math.max(1,s.ba)).toFixed(3)}}return Object.values(t).sort((a,b)=>b.points-a.points||b.nrr-a.nrr||a.team.localeCompare(b.team))}
+export function nextMatch(r){let j=r.matches.length,a,b,stage='League';if(j<70)[a,b]=fixture()[j];else{let top=standings(r).map(x=>x.team);stage=['Qualifier 1','Eliminator','Qualifier 2','Final'][j-70];if(!stage)return null;if(j===70)[a,b]=top.slice(0,2);else if(j===71)[a,b]=top.slice(2,4);else if(j===72)[a,b]=[r.matches[70].teams.find(k=>k!==r.matches[70].winner),r.matches[71].winner];else[a,b]=[r.matches[70].winner,r.matches[72].winner]}let random=rng(`${r.seed}:match:${j}`),pitch=2*random()-1,x=innings(random,r.teams[a].xi,r.teams[b].xi,null,pitch,120,10,true,r.teams[b].bowlingPlan),y=innings(random,r.teams[b].xi,r.teams[a].xi,x.runs+1,pitch,120,10,true,r.teams[a].bowlingPlan),superover=null,winner=x.runs>y.runs?a:b;if(x.runs===y.runs){let sa,sb;const over=(k,o)=>innings(random,r.teams[k].xi,r.teams[o].xi,null,0,6,2).runs;for(let i=0;i<20;i++){sa=over(a,b);sb=over(b,a);if(sa!==sb)break}superover=[sa,sb];winner=sa>sb?a:sb>sa?b:random()<.5?a:b}let m={id:j,stage,teams:[a,b],innings:[x,y],winner,superover,winningMargin:superover?"Super over" :winner===a?`${x.runs-y.runs} runs`:`${10-y.wickets} wickets`};r.matches.push(m);if(j===73){r.champion=winner;r.phase='finished'}return m}
+export function leaders(r){let bat={},bowl={};for(let m of r.matches)for(let inn of m.innings){for(let [id,x] of Object.entries(inn.bat)){if(!x.entered&&!x.balls&&!x.out)continue;let d=bat[id]??={id:+id,runs:0,balls:0,outs:0,innings:0,fours:0,sixes:0,hs:0,fifties:0,hundreds:0};d.innings++;d.outs+=+x.out;d.hs=Math.max(d.hs,x.runs);d.fifties+=+(x.runs>=50&&x.runs<100);d.hundreds+=+(x.runs>=100);for(let k of ['runs','balls','fours','sixes'])d[k]+=x[k]}for(let [id,x] of Object.entries(inn.bowl)){if(!x.balls)continue;let d=bowl[id]??={id:+id,balls:0,runs:0,wickets:0,four:0,five:0,best:[0,999]};for(let k of ['balls','runs','wickets'])d[k]+=x[k];d.four+=+(x.wickets===4);d.five+=+(x.wickets>=5);if(x.wickets>d.best[0]||(x.wickets===d.best[0]&&x.runs<d.best[1]))d.best=[x.wickets,x.runs]}}for(let d of Object.values(bat)){d.average=+(d.runs/Math.max(1,d.outs)).toFixed(2);d.sr=+(100*d.runs/Math.max(1,d.balls)).toFixed(2)}for(let d of Object.values(bowl)){d.economy=+(6*d.runs/Math.max(1,d.balls)).toFixed(2);d.average=+(d.runs/Math.max(1,d.wickets)).toFixed(2);d.sr=+(d.balls/Math.max(1,d.wickets)).toFixed(2)}return {batting:Object.values(bat).sort((a,b)=>b.runs-a.runs),bowling:Object.values(bowl).sort((a,b)=>b.wickets-a.wickets)}}
+

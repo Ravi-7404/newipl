@@ -1,0 +1,72 @@
+{
+  "CSK": {
+    "name": "Chennai Super Kings",
+    "shortName": "CSK",
+    "logo": "/logos/csk.png",
+    "primaryColor": "#F9CD05",
+    "secondaryColor": "#ffffff"
+  },
+  "MI": {
+    "name": "Mumbai Indians",
+    "shortName": "MI",
+    "logo": "/logos/mi.png",
+    "primaryColor": "#004BA0",
+    "secondaryColor": "#ffffff"
+  },
+  "RCB": {
+    "name": "Royal Challengers Bengaluru",
+    "shortName": "RCB",
+    "logo": "/logos/rcb.png",
+    "primaryColor": "#C8102E",
+    "secondaryColor": "#ffffff"
+  },
+  "KKR": {
+    "name": "Kolkata Knight Riders",
+    "shortName": "KKR",
+    "logo": "/logos/kkr.png",
+    "primaryColor": "#3A225D",
+    "secondaryColor": "#ffffff"
+  },
+  "GT": {
+    "name": "Gujarat Titans",
+    "shortName": "GT",
+    "logo": "/logos/gt.png",
+    "primaryColor": "#14213D",
+    "secondaryColor": "#ffffff"
+  },
+  "SRH": {
+    "name": "Sunrisers Hyderabad",
+    "shortName": "SRH",
+    "logo": "/logos/srh.png",
+    "primaryColor": "#F26522",
+    "secondaryColor": "#ffffff"
+  },
+  "RR": {
+    "name": "Rajasthan Royals",
+    "shortName": "RR",
+    "logo": "/logos/rr.png",
+    "primaryColor": "#EA1A85",
+    "secondaryColor": "#ffffff"
+  },
+  "DC": {
+    "name": "Delhi Capitals",
+    "shortName": "DC",
+    "logo": "/logos/dc.png",
+    "primaryColor": "#17479E",
+    "secondaryColor": "#ffffff"
+  },
+  "PBKS": {
+    "name": "Punjab Kings",
+    "shortName": "PBKS",
+    "logo": "/logos/pbks.png",
+    "primaryColor": "#D71920",
+    "secondaryColor": "#ffffff"
+  },
+  "LSG": {
+    "name": "Lucknow Super Giants",
+    "shortName": "LSG",
+    "logo": "/logos/lsg.png",
+    "primaryColor": "#1677B8",
+    "secondaryColor": "#ffffff"
+  }
+}

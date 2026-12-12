@@ -1,0 +1,29 @@
+services:
+  - type: web
+    name: ipl-arena-api
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /healthz
+    envVars:
+      - key: NODE_VERSION
+        value: 22.16.0
+      - key: ALLOWED_ORIGINS
+        sync: false
+      - key: DATABASE_PATH
+        value: ./data/arena.sqlite
+      - key: HISTORICAL_JSON_PATH
+        value: ./ipl_2023_2026_all.json
+      - key: GEMINI_STRATEGY_API_KEY
+        sync: false
+      - key: GEMINI_EVALUATION_API_KEY
+        sync: false
+      - key: TEAM_LOGOS_PATH
+        value: ./public/logos
+      - key: PLAYERS_JSON_PATH
+        value: ./players.json
+      - key: HISTORICAL_MIN_SAMPLES
+        value: '30'
+      - key: AI_REQUEST_TIMEOUT_MS
+        value: '45000'

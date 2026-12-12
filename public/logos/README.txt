@@ -1,0 +1,1 @@
+Supply authorized original franchise assets: csk.png mi.png rcb.png kkr.png gt.png srh.png rr.png dc.png pbks.png lsg.png. WebP and SVG also accepted. No actual logo artwork is bundled. /api/teams reports logoAvailable and relative URL; null means missing.
