@@ -1,15 +1,62 @@
+
 import { readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 
+// PLAYER DATABASE
+
 export const PLAYERS = JSON.parse(
-    readFileSync(process.env.PLAYERS_JSON_PATH || new URL('./players.json', import.meta.url), 'utf8')
+    readFileSync(
+        process.env.PLAYERS_JSON_PATH ||
+        new URL('./players.json', import.meta.url),
+        'utf8'
+    )
 );
 
-if(!Array.isArray(PLAYERS)||!PLAYERS.length)throw Error('Invalid player catalog');
-const seenIds=new Set();for(const p of PLAYERS){if(!Number.isInteger(p.id)||seenIds.has(p.id)||typeof p.name!=='string'||!['BAT','WK','AR','BOWL'].includes(p.role)||!Number.isFinite(p.rating)||p.rating<70||p.rating>100||typeof p.overseas!=='boolean')throw Error('Invalid catalog player: '+p.name);seenIds.add(p.id);p.base??=p.rating>=94?200:p.rating>=91?150:p.rating>=88?100:p.rating>=85?75:p.rating>=82?50:p.rating>=79?40:p.rating>=76?30:20;if(!Number.isInteger(p.base)||p.base<=0)throw Error('Invalid base price');}
+if (!Array.isArray(PLAYERS) || !PLAYERS.length) {
+    throw Error('Invalid player catalog');
+}
+
+const seenIds = new Set();
+
+for (const p of PLAYERS) {
+    if (
+        !Number.isInteger(p.id) ||
+        seenIds.has(p.id) ||
+        typeof p.name !== 'string' ||
+        !['BAT', 'WK', 'AR', 'BOWL'].includes(p.role) ||
+        !Number.isFinite(p.rating) ||
+        p.rating < 70 ||
+        p.rating > 100 ||
+        typeof p.overseas !== 'boolean'
+    ) {
+        throw Error('Invalid catalog player: ' + p.name);
+    }
+
+    seenIds.add(p.id);
+
+    // Base price depends exclusively on rating.
+    p.base =
+        p.rating >= 94 ? 200 :
+        p.rating >= 91 ? 150 :
+        p.rating >= 88 ? 100 :
+        p.rating >= 85 ? 75 :
+        p.rating >= 82 ? 50 :
+        p.rating >= 79 ? 40 :
+        p.rating >= 76 ? 30 : 20;
+
+    if (!Number.isInteger(p.base) || p.base <= 0) {
+        throw Error('Invalid base price');
+    }
+
+    // Remove previous auction prices.
+    delete p.history;
+}
+
 export const P = Object.fromEntries(
     PLAYERS.map(p => [p.id, p])
 );
+
+// FRANCHISES
 
 export const TEAMS = {
     CSK: 'Chennai Super Kings',
@@ -25,6 +72,7 @@ export const TEAMS = {
 };
 
 export const keys = Object.keys(TEAMS);
+
 export const ROLES = ['BAT', 'BOWL', 'WK', 'AR'];
 
 export const SETS = [
@@ -54,6 +102,8 @@ export const ORDER = PLAYERS.slice()
     )
     .map(p => p.id);
 
+// SEEDED RANDOM NUMBER GENERATOR
+
 export function rng(seed) {
     let x = createHash('sha256')
         .update(String(seed))
@@ -64,8 +114,34 @@ export function rng(seed) {
         x ^= x << 13;
         x ^= x >>> 17;
         x ^= x << 5;
+
         return (x >>> 0) / 4294967296;
     };
+}
+
+// RANDOMIZE EVERY AUCTION SET
+
+export function shuffled(ids, seed) {
+    const out = [...ids];
+    const random = rng(seed);
+
+    for (let i = out.length - 1; i > 0; i--) {
+        const j = Math.floor(random() * (i + 1));
+
+        [out[i], out[j]] = [out[j], out[i]];
+    }
+
+    return out;
+}
+
+export function auctionOrder(seed) {
+    return Array.from(
+        { length: 9 },
+        (_, i) => shuffled(
+            ORDER.filter(id => setNo(P[id]) === i),
+            `${seed}:set:${i}`
+        )
+    ).flat();
 }
 
 export const clock = () => Date.now() / 1000;
@@ -97,7 +173,7 @@ export function currentPool(r) {
     };
 }
 
-// SELECTABLE 3 / 5 SECOND TIMER
+// SELECTABLE TIMER
 
 export const bidWindow = r =>
     r.bidSeconds === 3 ? 3 : 5;
@@ -112,7 +188,9 @@ export function setBidWindow(
         team !== r.host ||
         !['lobby', 'auction'].includes(r.phase)
     ) {
-        throw Error('Only the host can change the bidding timer');
+        throw Error(
+            'Only the host can change the bidding timer'
+        );
     }
 
     if (seconds !== 3 && seconds !== 5) {
@@ -127,21 +205,30 @@ export function setBidWindow(
         !r.paused &&
         now >= r.deadline
     ) {
-        throw Error('Current window expired; try on the next player');
+        throw Error(
+            'Current window expired; try on the next player'
+        );
     }
 
     r.bidSeconds = seconds;
 
     if (r.phase === 'auction' && r.current) {
-        if (r.paused) r.remain = seconds;
-        else r.deadline = now + seconds;
+        if (r.paused) {
+            r.remain = seconds;
+        } else {
+            r.deadline = now + seconds;
+        }
     }
 
     if (r.phase === 'lobby') {
         r.remain = seconds;
     }
 
-    event(r, 'timer', `Host set bidding window to ${seconds}s`);
+    event(
+        r,
+        'timer',
+        `Host set bidding window to ${seconds}s`
+    );
 
     return true;
 }
@@ -160,6 +247,7 @@ export const counts = ids => {
 
         if (['BOWL', 'AR'].includes(p.role)) {
             a[3]++;
+
             if (!p.overseas) a[4]++;
         }
     }
@@ -185,7 +273,8 @@ export const valid = ids => {
 
 export const strength = ids =>
     Math.round(
-        10 * ids.reduce((s, i) => s + P[i].rating, 0) /
+        10 *
+        ids.reduce((s, i) => s + P[i].rating, 0) /
         Math.max(1, ids.length)
     ) / 10;
 
@@ -198,6 +287,8 @@ export const xiValid = (ids, squad) =>
     counts(ids)[2] >= 1 &&
     counts(ids)[3] >= 5;
 
+// OPTIMAL PLAYING XI
+
 export function bestXI(squad) {
     let dp = new Map([
         ['0,0,0,0', { s: 0, ids: [] }]
@@ -207,21 +298,31 @@ export function bestXI(squad) {
         let p = P[id];
 
         for (let [key, v] of [...dp]) {
-            let [n, o, w, b] = key.split(',').map(Number);
+            let [n, o, w, b] =
+                key.split(',').map(Number);
 
-            if (n >= 11 || o + +p.overseas > 4) continue;
+            if (
+                n >= 11 ||
+                o + +p.overseas > 4
+            ) continue;
 
             let k = [
                 n + 1,
                 o + +p.overseas,
-                Math.min(1, w + +(p.role === 'WK')),
+                Math.min(
+                    1,
+                    w + +(p.role === 'WK')
+                ),
                 Math.min(
                     5,
                     b + +['BOWL', 'AR'].includes(p.role)
                 )
             ].join(',');
 
-            let s = v.s + p.rating + (p.role === 'AR' ? 2 : 0);
+            let s =
+                v.s +
+                p.rating +
+                (p.role === 'AR' ? 2 : 0);
 
             if (!dp.has(k) || dp.get(k).s < s) {
                 dp.set(k, {
@@ -240,16 +341,20 @@ export function bestXI(squad) {
         .map(x => x[1])
         .sort((a, b) => b.s - a.s)[0];
 
-    if (!out) throw Error('No valid XI');
+    if (!out) {
+        throw Error('No valid XI');
+    }
 
     return out.ids.sort((a, b) =>
-        ['BAT', 'WK', 'AR', 'BOWL'].indexOf(P[a].role) -
-        ['BAT', 'WK', 'AR', 'BOWL'].indexOf(P[b].role) ||
+        ['BAT', 'WK', 'AR', 'BOWL']
+            .indexOf(P[a].role) -
+        ['BAT', 'WK', 'AR', 'BOWL']
+            .indexOf(P[b].role) ||
         P[b].rating - P[a].rating
     );
 }
 
-// NEW AUCTION ROOM
+// CREATE NEW ROOM
 
 export function newRoom(code, seed, demo = false) {
     return {
@@ -276,7 +381,9 @@ export function newRoom(code, seed, demo = false) {
             ])
         ),
 
-        queue: [...ORDER],
+        queue: auctionOrder(seed),
+
+        lot: 0,
         cursor: 0,
         sold: {},
         unsold: [],
@@ -310,7 +417,10 @@ const cat = id =>
     );
 
 const groups = pool => {
-    let g = Array.from({ length: 6 }, () => []);
+    let g = Array.from(
+        { length: 6 },
+        () => []
+    );
 
     for (let id of pool.sort((a, b) =>
         P[a].base - P[b].base ||
@@ -356,7 +466,10 @@ function options(g, offset, min, max) {
                         pref[0][x] +
                         pref[1][y] +
                         pref[2][z],
-                        x, y, z, n
+                        x,
+                        y,
+                        z,
+                        n
                     ]);
                 }
             }
@@ -365,6 +478,8 @@ function options(g, offset, min, max) {
 
     return out;
 }
+
+// MINIMUM FEASIBLE SQUAD COMPLETION
 
 export function cheapest(ids, g) {
     let [i, o, w, b, ib] = counts(ids);
@@ -381,7 +496,9 @@ export function cheapest(ids, g) {
         return null;
     }
 
-    if (valid(ids)) return { cost: 0, ids: [] };
+    if (valid(ids)) {
+        return { cost: 0, ids: [] };
+    }
 
     let extra = Math.min(
         24 - ids.length - di - doo,
@@ -394,12 +511,16 @@ export function cheapest(ids, g) {
 
     for (let lim of extra ? [0, extra] : [0]) {
         let ia = options(
-            g, 0, di,
+            g,
+            0,
+            di,
             Math.min(18 - i, di + lim)
         );
 
         let oa = options(
-            g, 3, doo,
+            g,
+            3,
+            doo,
             Math.min(8 - o, doo + lim)
         );
 
@@ -440,6 +561,8 @@ export function cheapest(ids, g) {
         : null;
 }
 
+// CHECK ALL TEN FRANCHISES
+
 export function witness(
     r,
     buyer = null,
@@ -473,13 +596,19 @@ export function witness(
     const need = k =>
         counts(ids[k]).reduce(
             (s, v, j) =>
-                s + Math.max(0, [12, 6, 1, 5, 2][j] - v),
+                s + Math.max(
+                    0,
+                    [12, 6, 1, 5, 2][j] - v
+                ),
             0
         );
 
     let orders = [
         ...(buyer
-            ? [[...byBudget.filter(k => k !== buyer), buyer]]
+            ? [[
+                ...byBudget.filter(k => k !== buyer),
+                buyer
+            ]]
             : []),
 
         byBudget,
@@ -510,7 +639,8 @@ export function witness(
 
             for (let i of a.ids) {
                 g[cat(i)].splice(
-                    g[cat(i)].indexOf(i), 1
+                    g[cat(i)].indexOf(i),
+                    1
                 );
             }
         }
@@ -521,15 +651,22 @@ export function witness(
     return null;
 }
 
+// MAXIMUM LEGAL BID
+
 const caches = new WeakMap();
 
 export function maxBid(r, k, pid) {
-    let key = `${pid}:${Object.keys(r.sold).length}`;
+    let key =
+        `${pid}:${Object.keys(r.sold).length}`;
 
     let entry = caches.get(r);
 
     if (!entry || entry.key !== key) {
-        entry = { key, values: {} };
+        entry = {
+            key,
+            values: {}
+        };
+
         caches.set(r, entry);
     }
 
@@ -549,14 +686,17 @@ export function maxBid(r, k, pid) {
         let w = witness(r, k, pid, 0);
 
         if (w) {
-            v = Math.max(0, t.purse - w[k].cost);
+            v = Math.max(
+                0,
+                t.purse - w[k].cost
+            );
         }
     }
 
     return entry.values[k] = v;
 }
 
-// BID INCREMENTS
+// STANDARD AND AGGRESSIVE BIDS
 
 export const nextBid = r =>
     !r.current
@@ -572,7 +712,14 @@ export const nextBid = r =>
                 [0, 5]
             ].find(([x]) => r.bid >= x)[1];
 
-export const aggressiveBid = r => !r.current ? 0 : r.highest ? r.bid+2*(nextBid(r)-r.bid) : nextBid(r)+5;
+export const aggressiveBid = r =>
+    !r.current
+        ? 0
+        : r.highest
+            ? r.bid + 2 * (nextBid(r) - r.bid)
+            : nextBid(r) + 5;
+
+// AUCTION EVENTS
 
 export function event(r, kind, text, extra = {}) {
     r.events.push({
@@ -586,15 +733,23 @@ export function event(r, kind, text, extra = {}) {
     r.version++;
 }
 
-// AUCTION START
+// START AUCTION
 
 export function start(r, now = clock()) {
     r.phase = 'auction';
 
-    event(r, 'start', 'The mega auction is live');
+    event(
+        r,
+        'start',
+        r.geminiRequired
+            ? 'Preparing first AI strategy'
+            : 'The mega auction is live'
+    );
 
     advance(r, now);
 }
+
+// NEXT PLAYER AND GEMINI SYNCHRONIZATION
 
 export function advance(r, now) {
     if (r.cursor >= r.queue.length) {
@@ -607,12 +762,20 @@ export function advance(r, now) {
         ) {
             r.round = 1;
 
-            r.queue = [...new Set(r.unsold)].sort(
+            r.queue = shuffled(
+                [...new Set(r.unsold)],
+                `${r.seed}:accelerated`
+            ).sort(
                 (a, b) =>
                     +!r.nominations.includes(a) -
-                    +!r.nominations.includes(b) ||
-                    P[b].rating - P[a].rating
+                    +!r.nominations.includes(b)
             );
+
+            delete r.activeStrategy;
+            delete r.previousStrategy;
+            delete r.stagedStrategy;
+            delete r.strategyRequested;
+            delete r.strategyError;
 
             r.cursor = 0;
             r.unsold = [];
@@ -628,14 +791,55 @@ export function advance(r, now) {
         }
     }
 
+    const nextLot = (r.lot || 0) + 1;
+    const nextId = r.queue[r.cursor];
+
+    const covers = plan =>
+        plan?.round === r.round &&
+        keys
+            .filter(k => !r.teams[k].owner)
+            .every(
+                k =>
+                    plan.teams?.[k]
+                        ?.bids?.[nextLot]
+                        ?.id === nextId
+            );
+
+    // Activate strategies only between auction lots.
+    if (covers(r.stagedStrategy)) {
+        r.previousStrategy = r.activeStrategy;
+        r.activeStrategy = r.stagedStrategy;
+
+        delete r.stagedStrategy;
+
+        r.strategyStatus = 'active';
+    }
+
+    // Never start a Gemini-controlled lot without a strategy.
+    if (
+        r.geminiRequired &&
+        !covers(r.activeStrategy)
+    ) {
+        if (!r.strategyWaiting) {
+            r.strategyWaiting = true;
+            r.version++;
+        }
+
+        r.deadline = 0;
+
+        return;
+    }
+
+    r.strategyWaiting = false;
     r.current = r.queue[r.cursor++];
-    r.lot = (r.lot || 0)+1; r.skipVotes=[];
-    if(r.stagedStrategy){r.previousStrategy=r.activeStrategy;r.activeStrategy=r.stagedStrategy;delete r.stagedStrategy;r.strategyStatus="active";}
+    r.lot = nextLot;
+    r.skipVotes = [];
     r.bid = 0;
     r.highest = null;
 
     r.deadline = now + bidWindow(r);
     r.bot_at = now + botDelay(r);
+
     r.version++;
 }
 
@@ -669,15 +873,24 @@ export function bid(
         version !== undefined &&
         version !== r.version
     ) {
-        throw Error('Bid state changed; try again');
+        throw Error(
+            'Bid state changed; try again'
+        );
     }
 
     if (k === r.highest) {
-        throw Error('You already lead the bidding');
+        throw Error(
+            'You already lead the bidding'
+        );
     }
 
-    if (amount !== nextBid(r) && amount !== aggressiveBid(r)) {
-        throw Error('Price changed; use the next legal bid');
+    if (
+        amount !== nextBid(r) &&
+        amount !== aggressiveBid(r)
+    ) {
+        throw Error(
+            'Price changed; use the next legal bid'
+        );
     }
 
     if (amount > maxBid(r, k, r.current)) {
@@ -686,13 +899,16 @@ export function bid(
         );
     }
 
-    if(r.skipVotes?.includes(k)) throw Error("Cancel skip before bidding");
+    if (r.skipVotes?.includes(k)) {
+        throw Error(
+            'Cancel skip before bidding'
+        );
+    }
+
     r.highest = k;
     r.bid = amount;
 
-    // Reset to the host-selected duration.
     r.deadline = now + bidWindow(r);
-
     r.bot_at = now + botDelay(r);
 
     event(
@@ -707,7 +923,7 @@ export function bid(
     );
 }
 
-// PLAYER SALE
+// FINALIZE CURRENT PLAYER
 
 export function sell(r, now) {
     let id = r.current;
@@ -752,7 +968,7 @@ export function sell(r, now) {
     r.deadline = now + 0.8;
 }
 
-// BEST PLAYING XI
+// AUTOMATIC PLAYING XI
 
 export function optimize(t, eligible = t.squad) {
     t.xi = bestXI(eligible);
@@ -829,9 +1045,15 @@ export function finish(r) {
     );
 }
 
-// ADAPTIVE AI FRANCHISE MANAGERS
+// ADAPTIVE AI VALUATION
 
-const defaultRoleTargets = {BAT:5,WK:2,BOWL:6,AR:5};
+const defaultRoleTargets = {
+    BAT: 5,
+    WK: 2,
+    BOWL: 6,
+    AR: 5
+};
+
 const roleBudget = {
     BAT: 0.31,
     WK: 0.14,
@@ -843,16 +1065,17 @@ const clip = (n, a, b) =>
     Math.max(a, Math.min(b, n));
 
 const botDelay = r =>
-    0.62 + 0.52 *
-    rng(`${r.seed}:delay:${r.version}`)();
+    0.62 +
+    0.52 * rng(
+        `${r.seed}:delay:${r.version}`
+    )();
 
 const snapshotCache = new WeakMap();
 
-// Evaluate the current auction market.
+// CURRENT GAME MARKET ANALYSIS
 
 function market(r) {
     let n = Object.keys(r.sold).length;
-
     let old = snapshotCache.get(r);
 
     if (old && old.n === n) return old;
@@ -889,7 +1112,10 @@ function market(r) {
         .reduce((a, b) => a + b.price, 0);
 
     let expected = Object.keys(r.sold)
-        .reduce((a, id) => a + reference(P[id]), 0);
+        .reduce(
+            (a, id) => a + reference(P[id]),
+            0
+        );
 
     let inflation = n >= 8
         ? clip(
@@ -911,20 +1137,19 @@ function market(r) {
     return out;
 }
 
-// Historical price or estimated valuation.
+// NO HISTORICAL AUCTION PRICE DEPENDENCE
 
 function reference(p) {
-    let history = p.history?.at(-1);
-
-    return history?.price ?? Math.max(
+    return Math.max(
         p.base,
         Math.round(
-            25 + 2200 * ((p.rating - 70) / 30) ** 3
+            25 +
+            2200 * ((p.rating - 70) / 30) ** 3
         )
     );
 }
 
-// Recent IPL performance adjustment.
+// RECENT CRICKET PERFORMANCE
 
 function form(p) {
     let s = p.stats?.['2026'];
@@ -962,7 +1187,7 @@ function form(p) {
     return clip(v, 0.94, 1.08);
 }
 
-// REAL-TIME AI PLAYER VALUATION
+// DYNAMIC PLAYER VALUATION
 
 export function valuation(r, k, p) {
     let t = r.teams[k];
@@ -984,7 +1209,6 @@ export function valuation(r, k, p) {
 
     let m = market(r);
     let ref = reference(p);
-    let historical = !!p.history?.length;
 
     let alternatives = m.byRole[p.role].filter(
         q =>
@@ -1051,7 +1275,8 @@ export function valuation(r, k, p) {
     }
 
     let spentRole = own.reduce(
-        (sum, id) => sum + (r.sold[id]?.price || 0),
+        (sum, id) =>
+            sum + (r.sold[id]?.price || 0),
         0
     );
 
@@ -1092,7 +1317,10 @@ export function valuation(r, k, p) {
 
     let contested =
         need && alternatives < 6
-            ? 1 + Math.min(0.06, rivalCount * 0.015)
+            ? 1 + Math.min(
+                0.06,
+                rivalCount * 0.015
+            )
             : 1;
 
     let value =
@@ -1112,15 +1340,12 @@ export function valuation(r, k, p) {
             )()
         );
 
-    // Historic price ceiling.
+    // Protect money for future players.
 
-    if (historical) {
-        value = Math.min(ref * 1.30, value);
-    }
-
-    // Protect funds for future purchases.
-
-    let remaining = Math.max(0, 18 - n - 1);
+    let remaining = Math.max(
+        0,
+        18 - n - 1
+    );
 
     let afterI = i + +!p.overseas;
     let afterO = o + +p.overseas;
@@ -1190,7 +1415,91 @@ export function valuation(r, k, p) {
     );
 }
 
-// LIVE AI BIDDING LOOP
+// GEMINI STRATEGY AND BUDGET SAFEGUARDS
+
+export function strategyCap(r, k, p) {
+    const plan = r.activeStrategy;
+
+    const item =
+        plan?.teams?.[k]?.bids?.[r.lot];
+
+    const local = valuation(r, k, p);
+    const t = r.teams[k];
+
+    // Maximum marquee expenditure: 55 crore.
+    const eliteSpent = t.squad
+        .filter(id => P[id].rating > 93)
+        .reduce(
+            (sum, id) =>
+                sum + (r.sold[id]?.price || 0),
+            0
+        );
+
+    const marqueeCap =
+        p.rating > 93 && r.round === 0
+            ? Math.max(0, 5500 - eliteSpent)
+            : Infinity;
+
+    // Maximum individual AI purchase: 25 crore.
+    const guard = Math.min(
+        local,
+        marqueeCap,
+        2500,
+        t.purse
+    );
+
+    if (item?.id === p.id) {
+        const spent = Object.entries(r.sold)
+            .filter(
+                ([id, x]) =>
+                    x.team === k &&
+                    !(plan.soldIds || []).includes(id)
+            )
+            .reduce(
+                (a, [id, x]) => a + x.price,
+                0
+            );
+
+        const own = t.squad.filter(
+            id => P[id].role === p.role
+        ).length;
+
+        const added = Math.max(
+            0,
+            own -
+            (plan.teams[k].roles[p.role] || 0)
+        );
+
+        return Math.max(
+            0,
+            Math.floor(
+                Math.min(
+                    item.max * Math.pow(0.85, added),
+                    plan.teams[k].budget - spent,
+                    guard
+                )
+            )
+        );
+    }
+
+    // No random bidding in Gemini-controlled rooms.
+    return r.geminiRequired
+        ? 0
+        : Math.max(0, Math.floor(guard));
+}
+
+function strategyItem(r, k, p) {
+    const item =
+        r.activeStrategy
+            ?.teams?.[k]
+            ?.bids?.[r.lot];
+
+    return item?.id === p.id
+        ? item
+        : undefined;
+}
+
+// REAL-TIME AI BIDDING LOOP
 
 export function tick(r, now = clock()) {
     if (
@@ -1202,8 +1511,15 @@ export function tick(r, now = clock()) {
 
     if (!r.current) {
         if (now >= r.deadline) {
+            const version = r.version;
+            const phase = r.phase;
+
             advance(r, now);
-            return true;
+
+            return (
+                r.version !== version ||
+                r.phase !== phase
+            );
         }
 
         return false;
@@ -1219,44 +1535,63 @@ export function tick(r, now = clock()) {
     let amount = nextBid(r);
     let p = P[r.current];
 
-    let random = rng(`${r.seed}:${r.version}`);
-
-    // Recalculate AI interest after each accepted bid.
-
-    let choices = keys.filter(k =>
-        !r.teams[k].owner &&
-        k !== r.highest &&
-        r.teams[k].purse >= amount
-    )
-    .map(k => ({
-        k,
-        v: strategyCap(r,k,p),
-        jitter: 0.88 + 0.24 * random(),
-        priority: strategyItem(r,k,p)?.priority ?? 3
-    }))
-    .filter(c => c.v >= amount)
-    .sort(
-        (a, b) =>
-            b.v * b.jitter * (0.8+0.08*b.priority) -
-            a.v * a.jitter * (0.8+0.08*a.priority)
+    let random = rng(
+        `${r.seed}:${r.version}`
     );
+
+    let choices = keys
+        .filter(k =>
+            !r.teams[k].owner &&
+            k !== r.highest &&
+            r.teams[k].purse >= amount
+        )
+        .map(k => ({
+            k,
+            v: strategyCap(r, k, p),
+            jitter: 0.88 + 0.24 * random(),
+            priority:
+                strategyItem(r, k, p)?.priority ?? 3
+        }))
+        .filter(c => c.v >= amount)
+        .sort(
+            (a, b) =>
+                b.v *
+                b.jitter *
+                (0.8 + 0.08 * b.priority) -
+                a.v *
+                a.jitter *
+                (0.8 + 0.08 * a.priority)
+        );
 
     for (let { k } of choices) {
         try {
-            bid(r, k, aggressiveBid(r)<=Math.min(strategyCap(r,k,p),maxBid(r,k,p.id)) && random()<(strategyItem(r,k,p)?.aggressive?0.65:0.25) ? aggressiveBid(r):amount, now);
+            const aggressive =
+                aggressiveBid(r) <= Math.min(
+                    strategyCap(r, k, p),
+                    maxBid(r, k, p.id)
+                ) &&
+                random() < (
+                    strategyItem(r, k, p)?.aggressive
+                        ? 0.65
+                        : 0.25
+                );
+
+            bid(
+                r,
+                k,
+                aggressive
+                    ? aggressiveBid(r)
+                    : amount,
+                now
+            );
+
             return true;
-        } catch {}
+        } catch {
+            // Try the next eligible AI franchise.
+        }
     }
 
     r.bot_at = now + 0.65;
 
     return false;
 }
-export function strategyCap(r,k,p){
- const plan=[r.activeStrategy,r.previousStrategy].find(x=>x?.teams?.[k]?.bids?.[r.lot]?.id===p.id), item=plan?.teams?.[k]?.bids?.[r.lot];
- if(item?.id===p.id){const spent=Object.entries(r.sold).filter(([id,x])=>x.team===k&&!(plan.soldIds||[]).includes(id)&&x.sequence>=plan.version).reduce((a,[id,x])=>a+x.price,0);const own=r.teams[k].squad.filter(id=>P[id].role===p.role).length;const added=Math.max(0,own-(plan.teams[k].roles[p.role]||0));return Math.max(0,Math.min(item.max*Math.pow(.72,added),plan.teams[k].budget-spent,r.teams[k].purse));}
- if((r.lot||0)<=10)return 1500+Math.floor(rng(`${r.seed}:${r.lot}:${k}:cap`)()*1501);
- return valuation(r,k,p);
-}
-
-function strategyItem(r,k,p){return [r.activeStrategy,r.previousStrategy].map(x=>x?.teams?.[k]?.bids?.[r.lot]).find(x=>x?.id===p.id);}
