@@ -1,54 +1,771 @@
-import {P,keys,counts,PLAYERS} from './engine.mjs';
-const pending=new WeakMap(),models=new Map();
-const env=(kind,suffix)=>process.env[`GEMINI_${kind}_${suffix}`];
-export async function call(kind,prompt){
-  const key=env(kind,'API_KEY');if(!key)throw Error('API key not configured');
-  const headers={'x-goog-api-key':key,'Content-Type':'application/json'};
-  let model=env(kind,'MODEL')||models.get(kind);
-  if(!model){let url='https://generativelanguage.googleapis.com/v1beta/models?pageSize=100',all=[];
-    for(let page=0;url&&page<20;page++){const res=await fetch(url,{headers,signal:AbortSignal.timeout(10000)});if(!res.ok)throw Error('Model discovery failed: '+res.status);const d=await res.json();all.push(...d.models||[]);url=d.nextPageToken?'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&pageToken='+encodeURIComponent(d.nextPageToken):null;}
-    const c=all.filter(x=>x.supportedGenerationMethods?.includes('generateContent')&&!/image|tts|audio|embedding|robotics|live/i.test(x.name));model=(c.find(x=>kind==='EVALUATION'?/pro/i.test(x.name):/flash/i.test(x.name)&&!/lite/i.test(x.name))||c.find(x=>/flash/i.test(x.name))||c[0])?.name;if(!model)throw Error('No compatible model');models.set(kind,model);
-  }
-  model=model.replace(/^models\//,'');
-  const res=await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,{method:'POST',headers,signal:AbortSignal.timeout(Number(process.env.AI_REQUEST_TIMEOUT_MS)||45000),body:JSON.stringify({contents:[{parts:[{text:prompt}]}],generationConfig:{responseMimeType:'application/json',maxOutputTokens:kind==='STRATEGY'?8192:8192}})});
-  if(!res.ok){if([404,400].includes(res.status))models.delete(kind);throw Error('Gemini HTTP '+res.status);}
-  const d=await res.json(),text=d.candidates?.[0]?.content?.parts?.filter(x=>!x.thought).map(x=>x.text||'').join('');if(!text)throw Error('Empty Gemini response');return JSON.parse(text);
-}
-const compact=p=>[p.id,p.name,p.role,p.rating,+p.overseas,p.base,p.position,p.history?.at(-1)?.price??null,p.stats?.['2026']??null];
-export function snapshot(r){
-  const lot=r.lot, upcoming=r.queue.slice(r.cursor,r.cursor+12).map((id,i)=>({lot:lot+i+1,player:compact(P[id])}));
-  const teams=Object.fromEntries(keys.map(k=>[k,{human:!!r.teams[k].owner,purse:r.teams[k].purse,squad:r.teams[k].squad.map(id=>[...compact(P[id]),r.sold[id]?.price??0]),counts:counts(r.teams[k].squad)}]));
-  const prev=r.queue[r.cursor-2];return {requestId:`${r.code}:${lot}:${r.version}`,lot,version:r.version,teams,window:[...(prev===undefined?[]:[{lot:lot-1,player:compact(P[prev]),status:r.sold[prev]?'SOLD':'UNSOLD',result:r.sold[prev]??null}]),{lot,player:compact(P[r.current]),status:'CURRENT',bid:r.bid,highest:r.highest},...upcoming.map(x=>({...x,status:'UPCOMING'}))],upcoming,remaining:PLAYERS.filter(p=>!r.sold[p.id]).map(p=>[p.id,p.role,p.rating,+p.overseas,p.base]),soldIds:Object.keys(r.sold)};
-}
-const prompt=s=>'Independent competitive auction bots: no franchise personality, coordination or predetermined winners. Integer lakhs. Optimize each AI squad separately, legal completion, marginal XI improvement, role balance, scarcity, purse and alternatives. Player arrays: id,name,role,rating,overseas,base,position,lastPrice,2026Stats; squad arrays append paidPrice. Counts: Indian,overseas,WK,bowling options,Indian bowling options. Rules: 18–24 squad, 12–18 Indians, 6–8 overseas, >=1 WK, >=5 bowling options incl >=2 Indian. Use upcoming lots only. For each AI return compact JSON {requestId,teams:{TEAM:{budget:integer,bids:[[lot,playerId,maxBid,priority0to5,idealBid,interest0to100,aggressive0or1],...]}}}. Budget is maximum combined additional spend from this snapshot. No prose, no fabricated stats. State:'+JSON.stringify(s);
-export function validatePlan(r,s,d){
-  if(d?.requestId!==s.requestId)return null;
-  const out={version:s.version,trigger:s.lot,requestId:s.requestId,soldIds:s.soldIds,teams:{}};
-  for(const k of keys.filter(k=>!s.teams[k].human&&!r.teams[k].owner)){
-    const t=d.teams?.[k];if(!t||!Number.isInteger(t.budget)||t.budget<0||!Array.isArray(t.bids))continue;
-    const bids={};for(const x of t.bids){if(!Array.isArray(x))continue;const [l,id,max,priority,ideal,interest,aggressive]=x;
-      if(!s.upcoming.some(p=>p.lot===l&&p.player[0]===id)||l<=r.lot||r.sold[id]||!Number.isInteger(max)||max<0||max>12500||!Number.isInteger(priority)||priority<0||priority>5)continue;
-      bids[l]={id,max,priority,ideal:Number.isInteger(ideal)?Math.max(0,Math.min(max,ideal)):max,interest:Number.isFinite(interest)?Math.max(0,Math.min(100,interest)):priority*20,aggressive:aggressive===1};
+
+import {
+    P,
+    keys,
+    counts,
+    PLAYERS
+} from './engine.mjs';
+
+// REQUEST AND RESPONSE MANAGEMENT
+
+const pending = new WeakMap();
+const models = new Map();
+const rawResponses = new WeakMap();
+
+const rawResponse = d =>
+    d &&
+    typeof d === 'object' &&
+    rawResponses.has(d)
+        ? rawResponses.get(d)
+        : JSON.stringify(d, null, 2);
+
+const env = (kind, suffix) =>
+    process.env[`GEMINI_${kind}_${suffix}`];
+
+// GEMINI API REQUEST
+
+export async function call(kind, prompt) {
+    const key = env(kind, 'API_KEY');
+
+    if (!key) {
+        throw Error('API key not configured');
     }
-    if(!Object.keys(bids).length)continue;const roles={};for(const p of s.teams[k].squad)roles[p[2]]=(roles[p[2]]||0)+1;
-    out.teams[k]={budget:Math.min(s.teams[k].purse,t.budget),bids,roles};
-  }
-  return Object.keys(out.teams).length?out:null;
+
+    const headers = {
+        'x-goog-api-key': key,
+        'Content-Type': 'application/json'
+    };
+
+    let model =
+        env(kind, 'MODEL') ||
+        models.get(kind);
+
+    // Automatically discover compatible models.
+
+    if (!model) {
+        let url =
+            'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100';
+
+        let all = [];
+
+        for (
+            let page = 0;
+            url && page < 20;
+            page++
+        ) {
+            const res = await fetch(url, {
+                headers,
+                signal: AbortSignal.timeout(10000)
+            });
+
+            if (!res.ok) {
+                throw Error(
+                    'Model discovery failed: ' +
+                    res.status
+                );
+            }
+
+            const d = await res.json();
+
+            all.push(...d.models || []);
+
+            url = d.nextPageToken
+                ? 'https://generativelanguage.googleapis.com/v1beta/models?pageSize=100&pageToken=' +
+                  encodeURIComponent(d.nextPageToken)
+                : null;
+        }
+
+        const candidates = all.filter(x =>
+            x.supportedGenerationMethods
+                ?.includes('generateContent') &&
+            !/image|tts|audio|embedding|robotics|live/i
+                .test(x.name)
+        );
+
+        model = (
+            candidates.find(x =>
+                kind === 'EVALUATION'
+                    ? /pro/i.test(x.name)
+                    : /flash/i.test(x.name) &&
+                      !/lite/i.test(x.name)
+            ) ||
+            candidates.find(x =>
+                /flash/i.test(x.name)
+            ) ||
+            candidates[0]
+        )?.name;
+
+        if (!model) {
+            throw Error('No compatible model');
+        }
+
+        models.set(kind, model);
+    }
+
+    model = model.replace(/^models\//, '');
+
+    const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent`,
+        {
+            method: 'POST',
+
+            headers,
+
+            signal: AbortSignal.timeout(
+                Number(
+                    process.env.AI_REQUEST_TIMEOUT_MS
+                ) || 45000
+            ),
+
+            body: JSON.stringify({
+                contents: [
+                    {
+                        parts: [
+                            {
+                                text: prompt
+                            }
+                        ]
+                    }
+                ],
+
+                generationConfig: {
+                    responseMimeType: 'application/json',
+
+                    maxOutputTokens:
+                        kind === 'STRATEGY'
+                            ? 16384
+                            : 8192
+                }
+            })
+        }
+    );
+
+    if (!res.ok) {
+        if ([404, 400].includes(res.status)) {
+            models.delete(kind);
+        }
+
+        throw Error(
+            'Gemini HTTP ' + res.status
+        );
+    }
+
+    const d = await res.json();
+
+    const text = d.candidates?.[0]
+        ?.content?.parts
+        ?.filter(x => !x.thought)
+        .map(x => x.text || '')
+        .join('');
+
+    if (!text) {
+        throw Error('Empty Gemini response');
+    }
+
+    try {
+        const parsed = JSON.parse(text);
+
+        if (
+            parsed &&
+            typeof parsed === 'object'
+        ) {
+            rawResponses.set(parsed, text);
+        }
+
+        return parsed;
+
+    } catch {
+        const e = Error(
+            'Gemini returned invalid JSON'
+        );
+
+        e.responseText = text;
+
+        throw e;
+    }
 }
-// The timer never awaits an API request. Keep at most one live request and one latest queued snapshot per room.
-export function schedule(r,save,request=call){
-  if(r.phase!=='auction'||!r.current||r.paused||r.lot%10!==8||r.strategyRequested===r.lot||!keys.some(k=>!r.teams[k].owner)||(!env('STRATEGY','API_KEY')&&request===call))return;
-  r.strategyRequested=r.lot;const s=snapshot(r);let state=pending.get(r);
-  if(state){state.queued=s;r.strategyStatus='queued';save(r);return;}
-  state={queued:null};pending.set(r,state);
-  const run=async initial=>{let snap=initial;try{while(snap&&r.phase==='auction'){
-    if(snap.upcoming.some(p=>p.lot>r.lot)){r.strategyStatus='pending';save(r);const began=Date.now();try{
-      const d=await request('STRATEGY',prompt(snap));if(r.phase==='auction'){
-        const plan=validatePlan(r,snap,d);if(plan&&(!r.stagedStrategy||plan.trigger>=r.stagedStrategy.trigger)){r.stagedStrategy=plan;r.strategyStatus='staged';}else r.strategyStatus='fallback';
-        r.strategyLatencyMs=Date.now()-began;save(r);
-      }
-    }catch{if(r.phase==='auction'){r.strategyStatus='fallback';save(r);}}}
-    snap=state.queued;state.queued=null;
-  }}finally{pending.delete(r);}};
-  void run(s).catch(()=>{pending.delete(r);});
+
+// COMPACT PLAYER DATA
+// Previous auction prices are intentionally excluded.
+
+const compact = p => [
+    p.id,
+    p.name,
+    p.role,
+    p.rating,
+    +p.overseas,
+    p.base,
+    p.position,
+    p.stats?.['2026'] ?? null
+];
+
+const bots = r =>
+    keys.filter(k => !r.teams[k].owner);
+
+// GENERATE CURRENT AUCTION SNAPSHOT
+
+export function snapshot(
+    r,
+    first = r.current
+        ? (r.activeStrategy?.end ?? r.lot) + 1
+        : (r.lot || 0) + 1
+) {
+    const next = (r.lot || 0) + 1;
+
+    const offset = first - next;
+
+    const upcoming = r.queue
+        .slice(
+            r.cursor + offset,
+            r.cursor + offset + 10
+        )
+        .map((id, i) => ({
+            lot: first + i,
+            player: compact(P[id])
+        }));
+
+    const teams = Object.fromEntries(
+        keys.map(k => [
+            k,
+            {
+                human: !!r.teams[k].owner,
+
+                purse: r.teams[k].purse,
+
+                squad: r.teams[k].squad.map(id => [
+                    ...compact(P[id]),
+                    r.sold[id]?.price ?? 0
+                ]),
+
+                counts: counts(
+                    r.teams[k].squad
+                )
+            }
+        ])
+    );
+
+    return {
+        requestId:
+            `${r.code}:${r.round}:${first}:${r.version}`,
+
+        round: r.round,
+
+        lot: r.lot || 0,
+
+        version: r.version,
+
+        teams,
+
+        upcoming,
+
+        current: r.current
+            ? {
+                lot: r.lot,
+                player: compact(P[r.current]),
+                bid: r.bid,
+                highest: r.highest
+            }
+            : null,
+
+        remaining: PLAYERS
+            .filter(p => !r.sold[p.id])
+            .map(p => [
+                p.id,
+                p.role,
+                p.rating,
+                +p.overseas,
+                p.base
+            ]),
+
+        soldIds: Object.keys(r.sold)
+    };
+}
+
+// GEMINI STRATEGY PROMPT
+
+export const strategyPrompt = s => `
+You manage independent competitive IPL fantasy
+auction bots.
+
+All prices are fictional integer lakhs.
+Starting purse per franchise: 12500.
+
+IMPORTANT PRICING RULE:
+
+Never use or infer previous real IPL auction
+prices, retention fees, salaries, or historical
+market values.
+
+Use ONLY the supplied:
+
+- Player rating
+- Player role
+- Nationality
+- Cricket performance
+- Current-game purchase prices
+- Franchise requirements
+- Remaining player alternatives
+- Remaining purse
+
+Optimize a balanced playing XI before buying
+expensive backup players.
+
+Preserve sufficient funds to satisfy:
+
+- Total squad: 18 to 24 players
+- Indian players: 12 to 18
+- Overseas players: 6 to 8
+- At least one wicketkeeper
+- At least five bowling options
+- At least two Indian bowling options
+- Playing XI maximum four overseas players
+
+Aim for a final squad of 20 to 22 players.
+
+Avoid collusion between AI franchises.
+Do not assign predetermined winners.
+
+Every AI franchise should compete independently.
+
+For each AI franchise, return a bidding decision
+for EVERY upcoming lot.
+
+Return a maximum bid of zero if the franchise
+is not interested in the player.
+
+Marquee expenditure target: maximum 5500 lakhs.
+Individual purchase maximum: 2500 lakhs.
+
+The backend may enforce lower dynamic caps.
+
+Batch budget is the maximum combined additional
+expenditure since this snapshot, including any
+intervening purchases.
+
+Player array format:
+
+[
+    id,
+    name,
+    role,
+    rating,
+    overseas,
+    base,
+    position,
+    2026Stats
+]
+
+Squad arrays append the current-game paidPrice.
+
+Counts array:
+
+[
+    Indian,
+    overseas,
+    wicketkeepers,
+    bowlingOptions,
+    IndianBowlingOptions
+]
+
+Return ONLY valid JSON in the following format:
+
+{
+    "requestId": "EXACT_REQUEST_ID",
+    "teams": {
+        "TEAM": {
+            "budget": 4000,
+            "bids": [
+                [
+                    lot,
+                    playerId,
+                    maxBid,
+                    priority0to5,
+                    idealBid,
+                    interest0to100,
+                    aggressive0or1
+                ]
+            ]
+        }
+    }
+}
+
+Every AI franchise must be included.
+
+Every upcoming player must have exactly one
+decision for every AI franchise.
+
+Human franchises do not need bidding decisions.
+
+Do not fabricate player statistics.
+
+CURRENT AUCTION STATE:
+
+${JSON.stringify(s)}
+`;
+
+// VALIDATE GEMINI RESPONSE
+
+export function validatePlan(r, s, d) {
+    if (
+        d?.requestId !== s.requestId ||
+        s.round !== r.round ||
+        !s.upcoming.length ||
+        s.upcoming[0].lot <= (r.lot || 0)
+    ) {
+        return null;
+    }
+
+    const first = s.upcoming[0].lot;
+
+    const end = s.upcoming.at(-1).lot;
+
+    // Ensure that the response matches the actual
+    // unstarted player sequence.
+
+    if (
+        s.upcoming.some(
+            x =>
+                r.queue[
+                    r.cursor +
+                    x.lot -
+                    (r.lot || 0) -
+                    1
+                ] !== x.player[0]
+        )
+    ) {
+        return null;
+    }
+
+    const out = {
+        version: s.version,
+        round: s.round,
+        first,
+        end,
+        requestId: s.requestId,
+        soldIds: s.soldIds,
+        teams: {}
+    };
+
+    for (const k of bots(r)) {
+        const t = d.teams?.[k];
+
+        if (
+            !t ||
+            !Number.isInteger(t.budget) ||
+            t.budget < 0 ||
+            !Array.isArray(t.bids)
+        ) {
+            return null;
+        }
+
+        const bids = {};
+
+        for (const x of t.bids) {
+            if (!Array.isArray(x)) {
+                return null;
+            }
+
+            const [
+                l,
+                id,
+                max,
+                priority,
+                ideal,
+                interest,
+                aggressive
+            ] = x;
+
+            if (
+                !s.upcoming.some(
+                    p =>
+                        p.lot === l &&
+                        p.player[0] === id
+                ) ||
+                bids[l] ||
+                r.sold[id] ||
+                !Number.isInteger(max) ||
+                max < 0 ||
+                max > 12500 ||
+                !Number.isInteger(priority) ||
+                priority < 0 ||
+                priority > 5
+            ) {
+                return null;
+            }
+
+            bids[l] = {
+                id,
+
+                max,
+
+                priority,
+
+                ideal: Number.isInteger(ideal)
+                    ? Math.max(
+                        0,
+                        Math.min(max, ideal)
+                    )
+                    : max,
+
+                interest: Number.isFinite(interest)
+                    ? Math.max(
+                        0,
+                        Math.min(100, interest)
+                    )
+                    : priority * 20,
+
+                aggressive: aggressive === 1
+            };
+        }
+
+        // Every AI team must cover all upcoming lots.
+
+        if (
+            Object.keys(bids).length !==
+            s.upcoming.length
+        ) {
+            return null;
+        }
+
+        const roles = {};
+
+        for (const p of s.teams[k].squad) {
+            roles[p[2]] =
+                (roles[p[2]] || 0) + 1;
+        }
+
+        out.teams[k] = {
+            budget: Math.min(
+                s.teams[k].purse,
+                t.budget
+            ),
+
+            bids,
+
+            roles
+        };
+    }
+
+    return out;
+}
+
+// GEMINI STRATEGY SCHEDULER
+//
+// Before auction: request lots 1-10.
+// At lot 7: request lots 11-20.
+// At lot 17: request lots 21-30.
+// At lot 27: request lots 31-40.
+//
+// Strategies activate only between lots.
+// No API request blocks an active bidding timer.
+
+export function schedule(
+    r,
+    save,
+    request = call,
+    notify = () => {}
+) {
+    if (
+        r.phase !== 'auction' ||
+        !r.geminiRequired ||
+        r.paused ||
+        !bots(r).length ||
+        pending.has(r)
+    ) {
+        return;
+    }
+
+    let first;
+
+    if (r.current) {
+        const end = r.activeStrategy?.end;
+
+        if (
+            !end ||
+            r.lot < end - 3
+        ) {
+            return;
+        }
+
+        first = end + 1;
+
+    } else if (r.strategyWaiting) {
+        first = (r.lot || 0) + 1;
+
+    } else {
+        return;
+    }
+
+    const s = snapshot(r, first);
+
+    if (!s.upcoming.length) {
+        return;
+    }
+
+    // Do not request a batch already available.
+
+    if (
+        r.stagedStrategy?.round === r.round &&
+        r.stagedStrategy.first === first
+    ) {
+        return;
+    }
+
+    const batch = `${r.round}:${first}`;
+
+    if (r.strategyRequested === batch) {
+        return;
+    }
+
+    r.strategyAttempt =
+        (r.strategyAttempt || 0) + 1;
+
+    s.requestId += `:${r.strategyAttempt}`;
+
+    r.strategyRequested = batch;
+    r.strategyStatus = 'pending';
+
+    delete r.strategyError;
+
+    pending.set(r, batch);
+
+    save(r);
+
+    const began = Date.now();
+
+    // Host-only response notifications are delivered
+    // through the server's notify callback.
+
+    const report = data => {
+        try {
+            notify(r, data);
+        } catch {
+            // Debug notifications must never
+            // interfere with the auction.
+        }
+    };
+
+    const run = async () => {
+        let d;
+
+        try {
+            d = await request(
+                'STRATEGY',
+                strategyPrompt(s)
+            );
+
+            // Ignore responses for completed rounds.
+
+            if (
+                r.phase !== 'auction' ||
+                r.round !== s.round
+            ) {
+                return;
+            }
+
+            const plan = validatePlan(r, s, d);
+
+            if (!plan) {
+                throw Error(
+                    'Incomplete or invalid Gemini strategy; retry required'
+                );
+            }
+
+            // Stage the strategy without changing
+            // the currently active player's strategy.
+
+            r.stagedStrategy = plan;
+
+            r.strategyStatus = 'staged';
+
+            r.strategyLatencyMs =
+                Date.now() - began;
+
+            save(r);
+
+            // Send the actual Gemini response to
+            // the authenticated host.
+
+            report({
+                requestId: s.requestId,
+
+                first,
+
+                last: s.upcoming.at(-1).lot,
+
+                latencyMs: r.strategyLatencyMs,
+
+                accepted: true,
+
+                response: rawResponse(d)
+            });
+
+        } catch (e) {
+            if (
+                r.phase === 'auction' &&
+                r.round === s.round
+            ) {
+                r.strategyStatus = 'error';
+
+                r.strategyError = String(
+                    e.message ||
+                    'Gemini request failed'
+                ).slice(0, 250);
+
+                save(r);
+
+                // Also expose invalid model responses
+                // for host debugging.
+
+                if (
+                    d !== undefined ||
+                    e.responseText
+                ) {
+                    report({
+                        requestId: s.requestId,
+
+                        first,
+
+                        last: s.upcoming.at(-1).lot,
+
+                        latencyMs:
+                            Date.now() - began,
+
+                        accepted: false,
+
+                        response:
+                            e.responseText ??
+                            rawResponse(d)
+                    });
+                }
+            }
+
+        } finally {
+            pending.delete(r);
+        }
+    };
+
+    // Execute asynchronously without blocking bidding.
+
+    void run().catch(
+        () => pending.delete(r)
+    );
+}
+
+// HOST RETRY AFTER GEMINI FAILURE
+
+export function retryStrategy(r) {
+    if (
+        pending.has(r) ||
+        r.strategyStatus !== 'error'
+    ) {
+        throw Error(
+            'No failed strategy to retry'
+        );
+    }
+
+    delete r.strategyRequested;
+    delete r.strategyError;
+
+    r.strategyStatus = 'retry';
 }
